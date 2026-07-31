@@ -1,0 +1,15 @@
+# Terraform
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/terraform.tfvars
+**/.terraform.lock.hcl
+
+# Sensitive files
+*.pem
+
+# macOS
+.DS_Store
+
+# VS Code
+.vscode/

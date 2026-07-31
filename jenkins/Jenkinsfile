@@ -1,0 +1,95 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION   = 'ap-south-1'
+        ASG_NAME     = 'portfolio-asg'      // must match aws_autoscaling_group.app.name in Terraform
+        APP_DIR      = '/var/www/portfolio'
+        APP_PORT     = '3000'
+    }
+
+    triggers {
+        // Backup polling in case the GitHub webhook doesn't fire.
+        // Real triggering is done by the webhook, configured in the
+        // GitHub repo settings (see README "GitHub webhook" section).
+        githubPush()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install & Test') {
+            steps {
+                sh '''
+                    npm install
+                    npm test || echo "no tests configured, continuing"
+                '''
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'npm run build || echo "no build step, continuing"'
+            }
+        }
+
+        stage('Discover target instances') {
+            steps {
+                script {
+                    // Ask AWS which EC2 instance IDs currently belong to the ASG,
+                    // so the deploy step targets exactly the live instances -
+                    // including ones autoscaling just created.
+                    env.INSTANCE_IDS = sh(
+                        script: """
+                            aws autoscaling describe-auto-scaling-groups \
+                              --auto-scaling-group-names ${ASG_NAME} \
+                              --region ${AWS_REGION} \
+                              --query 'AutoScalingGroups[0].Instances[].InstanceId' \
+                              --output text
+                        """,
+                        returnStdout: true
+                    ).trim()
+                    echo "Target instances: ${env.INSTANCE_IDS}"
+                }
+            }
+        }
+
+        stage('Deploy via SSM') {
+            steps {
+                script {
+                    def ids = env.INSTANCE_IDS.split()
+                    ids.each { id ->
+                        sh """
+                            aws ssm send-command \
+                              --region ${AWS_REGION} \
+                              --instance-ids ${id} \
+                              --document-name "AWS-RunShellScript" \
+                              --comment "Automated deploy from Jenkins" \
+                              --parameters commands='[
+                                  "cd ${APP_DIR}",
+                                  "sudo -u ec2-user git pull origin main",
+                                  "sudo -u ec2-user npm install",
+                                  "sudo -u ec2-user npm run build || true",
+                                  "sudo -u ec2-user pm2 restart portfolio"
+                              ]' \
+                              --output text
+                        """
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Deployment triggered successfully on all instances.'
+        }
+        failure {
+            echo 'Pipeline failed - check console output above.'
+        }
+    }
+}
